@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Nina Avatar</title>
+    <style>
+        body { font-family: sans-serif; margin: 0; padding: 0; background: #111; color: #eee; display: flex; flex-direction: column; align-items: center; height: 100vh; }
+        #container { text-align: center; width: 100%; max-width: 600px; margin-top: 20px; }
+        #avatar { width: 200px; height: 200px; background: radial-gradient(circle at center, #222, #111); border-radius: 50%; margin: 20px auto; position: relative; overflow: hidden; }
+        #avatar img { width: 100%; height: 100%; object-fit: cover; }
+        #mouth { position: absolute; bottom: 20%; left: 50%; transform: translateX(-50%); width: 60%; height: 20%; background: rgba(255,0,0,0.3); border-radius: 50%; }
+        #chatbox { margin-top: 20px; }
+        #input { width: 70%; padding: 10px; font-size: 1rem; }
+        #send { padding: 10px 20px; font-size: 1rem; }
+        #logs { margin-top: 10px; font-size: 0.9rem; height: 150px; overflow-y: auto; background: #222; padding: 10px; width: 90%; border-radius: 5px; }
+        button { cursor: pointer; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <h1>Nina Avatar</h1>
+        <div id="avatar">
+            <img src="/img/avatar.jpg" alt="Avatar" style="width:100%;height:100%;object-fit:cover;">
+            <div id="mouth"></div>
+        </div>
+        <div id="chatbox">
+            <input type="text" id="input" placeholder="Type a message...">
+            <button id="send">Send</button>
+        </div>
+        <div id="logs"></div>
+    </div>
+
+    <script>
+        const log = (msg) => {
+            const logs = document.getElementById('logs');
+            logs.innerHTML += `[${new Date().toLocaleTimeString()}] ${msg}<br>`;
+            logs.scrollTop = logs.scrollHeight;
+        };
+
+        const mouth = document.getElementById('mouth');
+        let speaking = false;
+        let animationFrameId = null;
+
+        function startLipSync() {
+            function animate() {
+                // Simple pulsing animation when speaking
+                const t = Date.now() * 0.002; // speed
+                const scale = 0.5 + 0.5 * Math.sin(t); // varies between 0 and 1
+                mouth.style.transform = `translateX(-50%) scaleY(${scale})`;
+                animationFrameId = requestAnimationFrame(animate);
+            }
+            animate();
+        }
+
+        function stopLipSync() {
+            if (animationFrameId) {
+                cancelAnimationFrame(animationFrameId);
+                animationFrameId = null;
+            }
+            mouth.style.transform = `translateX(-50%) scaleY(1)`;
+        }
+
+        // Initialize SpeechRecognition
+        const recognition = new (window.SpeechRecognition || window.webkitSpeechRecognition)();
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.lang = 'en-US';
+
+        recognition.onresult = (event) => {
+            let transcript = '';
+            for (let i = event.resultIndex; i < event.results.length; ++i) {
+                if (event.results[i].isFinal) {
+                    transcript += event.results[i][0].transcript;
+                } else {
+                    transcript += event.results[i][0].transcript;
+                }
+            }
+            // Update input box with transcript (optional)
+            const input = document.getElementById('input');
+            input.value = transcript;
+        };
+
+        recognition.onstart = () => {
+            log('Speech recognition started');
+            speaking = true;
+            startLipSync();
+        };
+
+        recognition.onend = () => {
+            log('Speech recognition ended');
+            speaking = false;
+            stopLipSync();
+            // Attempt to restart if not stopped manually
+            if (!speaking) {
+                recognition.start();
+            }
+        };
+
+        recognition.onerror = (event) => {
+            log('Speech recognition error: ' + event.error);
+        };
+
+        // Start recognition on load
+        window.addEventListener('load', () => {
+            navigator.mediaDevices.getUserMedia({ audio: true })
+                .then(() => {
+                    log('Microphone access granted');
+                    recognition.start();
+                })
+                .catch(err => {
+                    log('Microphone error: ' + err);
+                });
+        });
+
+        // Send button handler
+        document.getElementById('send').addEventListener('click', async () => {
+            const input = document.getElementById('input');
+            let prompt = input.value.trim();
+            if (!prompt) return;
+            log(`You: ${prompt}`);
+            input.value = '';
+            // Disable button while waiting
+            const btn = document.getElementById('send');
+            btn.disabled = true;
+            btn.textContent = 'Sending...';
+
+            try {
+                const resp = await fetch(`/chat?prompt=${encodeURIComponent(prompt)}`);
+                const data = await resp.json();
+                log(`Nina: ${data.response || '(no response)'}`);
+                // Speak the response using SpeechSynthesis
+                const utterance = new SpeechSynthesisUtterance(data.response || '');
+                utterance.onstart = () => {
+                    speaking = true;
+                    startLipSync();
+                };
+                utterance.onend = () => {
+                    speaking = false;
+                    stopLipSync();
+                };
+                utterance.onerror = (e) => {
+                    log('Speech synthesis error: ' + e);
+                    speaking = false;
+                    stopLipSync();
+                };
+                window.speechSynthesis.speak(utterance);
+            } catch (e) {
+                log('Error: ' + e);
+                btn.disabled = false;
+                btn.textContent = 'Send';
+            }
+        });
+
+        // Enter key to send
+        document.getElementById('input').addEventListener('keypress', e => {
+            if (e.key === 'Enter') {
+                document.getElementById('send').click();
+            }
+        });
+    </script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Nina Avatar</title>
+    <style>
+        body { margin:0; font-family: sans-serif; background:#fafafa; }
+        #threejs { display:block; margin:20px auto; background:#eee; }
+        .container { max-width:600px; margin:20px auto; text-align:center; }
+        button { padding:0.5rem 1rem; font-size:1rem; cursor:pointer; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+    <!-- Three.js library -->
+    <script type="module">
+        import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.162.0/build/three.module.js';
+        // Expose globally for WASM to access
+        window.THREE = THREE;
+    </script>
+    <!-- The Dioxus app will be instantiated here -->
+    <script type="module" src="/index.js"></script>
+</body>
+</html>
