@@ -41,6 +41,7 @@
         const mouth = document.getElementById('mouth');
         let speaking = false;
         let animationFrameId = null;
+        let audio = null; // Audio element for TTS playback
 
         function startLipSync() {
             function animate() {
@@ -61,58 +62,6 @@
             mouth.style.transform = `translateX(-50%) scaleY(1)`;
         }
 
-        // Initialize SpeechRecognition
-        const recognition = new (window.SpeechRecognition || window.webkitSpeechRecognition)();
-        recognition.continuous = true;
-        recognition.interimResults = true;
-        recognition.lang = 'en-US';
-
-        recognition.onresult = (event) => {
-            let transcript = '';
-            for (let i = event.resultIndex; i < event.results.length; ++i) {
-                if (event.results[i].isFinal) {
-                    transcript += event.results[i][0].transcript;
-                } else {
-                    transcript += event.results[i][0].transcript;
-                }
-            }
-            // Update input box with transcript (optional)
-            const input = document.getElementById('input');
-            input.value = transcript;
-        };
-
-        recognition.onstart = () => {
-            log('Speech recognition started');
-            speaking = true;
-            startLipSync();
-        };
-
-        recognition.onend = () => {
-            log('Speech recognition ended');
-            speaking = false;
-            stopLipSync();
-            // Attempt to restart if not stopped manually
-            if (!speaking) {
-                recognition.start();
-            }
-        };
-
-        recognition.onerror = (event) => {
-            log('Speech recognition error: ' + event.error);
-        };
-
-        // Start recognition on load
-        window.addEventListener('load', () => {
-            navigator.mediaDevices.getUserMedia({ audio: true })
-                .then(() => {
-                    log('Microphone access granted');
-                    recognition.start();
-                })
-                .catch(err => {
-                    log('Microphone error: ' + err);
-                });
-        });
-
         // Send button handler
         document.getElementById('send').addEventListener('click', async () => {
             const input = document.getElementById('input');
@@ -126,29 +75,59 @@
             btn.textContent = 'Sending...';
 
             try {
+                // Get response from backend chat endpoint
                 const resp = await fetch(`/chat?prompt=${encodeURIComponent(prompt)}`);
                 const data = await resp.json();
-                log(`Nina: ${data.response || '(no response)'}`);
-                // Speak the response using SpeechSynthesis
-                const utterance = new SpeechSynthesisUtterance(data.response || '');
-                utterance.onstart = () => {
+                const responseText = data.response || '(no response)';
+                log(`Nina: ${responseText}`);
+
+                // Speak the response using backend TTS endpoint
+                if (audio) {
+                    audio.pause();
+                    audio = null;
+                }
+                audio = new Audio(`/tts?text=${encodeURIComponent(responseText)}`);
+                audio.onplay = () => {
+                    log('TTS playback started');
                     speaking = true;
                     startLipSync();
                 };
-                utterance.onend = () => {
+                audio.onended = () => {
+                    log('TTS playback ended');
                     speaking = false;
                     stopLipSync();
+                    audio = null;
                 };
-                utterance.onerror = (e) => {
-                    log('Speech synthesis error: ' + e);
+                audio.onerror = (e) => {
+                    log('TTS playback error: ' + e);
                     speaking = false;
                     stopLipSync();
+                    audio = null;
+                    btn.disabled = false;
+                    btn.textContent = 'Send';
                 };
-                window.speechSynthesis.speak(utterance);
+                audio.play().catch(err => {
+                    log('TTS play failed: ' + err);
+                    speaking = false;
+                    stopLipSync();
+                    audio = null;
+                    btn.disabled = false;
+                    btn.textContent = 'Send';
+                });
             } catch (e) {
                 log('Error: ' + e);
                 btn.disabled = false;
                 btn.textContent = 'Send';
+            } finally {
+                // Re-enable button after attempt (if not already handled by audio events)
+                // Actually we re-enable in audio.onerror or after play failure; but also if we never started audio?
+                // We'll keep a timeout to re-enable just in case.
+                setTimeout(() => {
+                    if (btn.disabled) {
+                        btn.disabled = false;
+                        btn.textContent = 'Send';
+                    }
+                }, 2000);
             }
         });
 

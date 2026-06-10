@@ -1,240 +1,145 @@
-use dioxus::prelude::*;
-use dioxus::web::*;
-use wasm_bindgen::JsCast;
-use web_sys::{Blob, AudioContext, MediaStream, MediaRecorder, HtmlCanvasElement};
-use gloo_net::websocket::futures::WebSocket;
-use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
-use std::rc::Rc;
-use wasm_bindgen_futures::future_to_promise;
-use wasm_bindgen::JsValue;
-use web_sys::RequestInit;
-use web_sys::Request;
-use web_sys::Window;
-use web_sys::console;
+use bevy::prelude::*;
+use bevy::render::mesh::shape;
+use bevy::window::{Window, PresentMode, WindowResolution};
+use dioxus::prelude::{use_signal, use_effect, rsx, Element};
+use wasm_bindgen::prelude::*;
+use web_sys::{window, HtmlCanvasElement};
 
-// ----- Message types from server -----
-#[derive(Debug, Clone, Deserialize, Serialize)]
-enum ServerMsg {
-    Stt { text: String },
-    SttPartial { text: String },
-    TtsAudio { data: String }, // base64 encoded wav
-}
-
-// ----- App state -----
-#[derive(Default)]
+#[derive(Resource, Default)]
 struct AppState {
-    mic_on: bool,
-    transcript: String,
-    llm_reply: String,
-    ws: Option<WebSocket>,
-    audio_context: Option<AudioContext>,
-    media_recorder: Option<MediaRecorder>,
-    media_stream: Option<MediaStream>,
+    show_chat: bool,
 }
 
-// ----- Component -----
-fn App(cx: Scope) -> Element {
-    let state = use_ref(cx, || Rc::new(RefCell::new(AppState::default())));
+#[derive(Resource)]
+struct CubeEntity(Entity);
 
-    // ----- Mic toggle -----
-    let toggle_mic = {
-        let state = state.clone();
-        move |_| {
-            let mut s = state.borrow_mut();
-            if s.mic_on {
-                stop_mic(&s);
-                s.mic_on = false;
-            } else {
-                wasm_bindgen_futures::spawn_local(async move {
-                    start_mic(&state).await;
-                    let mut s = state.borrow_mut();
-                    s.mic_on = true;
-                });
-            }
-        }
-    };
-
-    // ----- WebSocket receive loop -----
-    {
-        let state = state.clone();
-        use_future(cx, || {
-            let state = state.clone();
-            async move {
-                loop {
-                    // Try to open WS if not already open
-                    {
-                        let s = state.borrow();
-                        if s.ws.is_none() {
-                            // drop the borrow before spawning
-                            drop(s);
-                            let state_clone = state.clone();
-                            wasm_bindgen_futures::spawn_local(async move {
-                                match WebSocket::open("wss://nina.dazeofthewolf.com/ws/audio").await {
-                                    Ok(ws) => {
-                                        let mut s = state_clone.borrow_mut();
-                                        s.ws = Some(ws);
-                                        // start receiving loop
-                                        let ws_clone = s.ws.clone().unwrap();
-                                        wasm_bindgen_futures::spawn_local(async move {
-                                            let mut ws = ws_clone;
-                                            while let Ok(msg) = ws.recv().await {
-                                                if let Ok(text) = msg.as_text() {
-                                                    if let Ok(server_msg) = serde_json::from_str::<ServerMsg>(&text) {
-                                                        let mut s = state_clone.borrow_mut();
-                                                        match server_msg {
-                                                            ServerMsg::Stt { text } => {
-                                                                s.transcript = text;
-                                                                // after final transcript, call LLM and TTS
-                                                                let prompt = text.clone();
-                                                                wasm_bindgen_futures::spawn_local(async move {
-                                                                    // call /chat
-                                                                    let client_req = Request::new_with_str(&format!("/chat?prompt={}", urlencoding::encode(&prompt)))
-                                                                        .unwrap();
-                                                                    let mut opts = RequestInit::new();
-                                                                    opts.method("GET");
-                                                                    let request = Request::new_with_str_and_init(&format!("/chat?prompt={}", urlencoding::encode(&prompt)), &opts).unwrap();
-                                                                    window().unwrap().fetch_with_request(&request).await.unwrap();
-                                                                });
-                                                            }
-                                                            ServerMsg::SttPartial { text } => {
-                                                                s.transcript = text;
-                                                            }
-                                                            ServerMsg::TtsAudio { data } => {
-                                                                // decode base64
-                                                                let decoded = base64::decode(&data).unwrap_or_default();
-                                                                // play audio
-                                                                if let Some(ctx) = &s.audio_context {
-                                                                    // create buffer source
-                                                                    let buffer = ctx.decode_audio_data_sync(&js_sys::Uint8Array::from(&decoded[..]).into()).unwrap();
-                                                                    let source = ctx.create_buffer_source().unwrap();
-                                                                    source.set_buffer(Some(&buffer));
-                                                                    source.connect_with_audio_node(&ctx.destination()).unwrap();
-                                                                    source.start().unwrap();
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    }
-                                    Err(e) => {
-                                        console::error_1(&JsValue::from_str(&format!("WS error: {}", e)));
-                                        // retry after a short delay
-                                        gloo_timers::callback::Timeout::new(2000, || {}).await;
-                                    }
-                                }
-                            });
-                        }
-                    }
-                    // small sleep to avoid busy loop
-                    gloo_timers::callback::Timeout::new(500, || {}).await;
-                }
-            }
-        });
-    }
-
-    // ----- Render -----
-    render! {
-        div {
-            class: "container",
-            style: "max-width: 600px; margin: 2rem auto; text-align: center; font-family: sans-serif;",
-            h1 { "Nina – Your AI Avatar" }
-            div {
-                style: "margin: 1rem 0;",
-                canvas {
-                    id: "threejs",
-                    width: "400",
-                    height: "300",
-                    style: "border: 1px solid #ccc; display: block; margin: 0 auto;",
-                }
-            }
-            div {
-                style: "margin: 1rem 0;",
-                button {
-                    onclick: toggle_mic,
-                    style: "padding: 0.5rem 1rem; font-size: 1rem;",
-                    "{if state.read().mic_on { \"Stop Listening\" } else { \"Start Listening\" }}"
-                }
-            }
-            div {
-                style: "margin-bottom: 1rem;",
-                p { style: "font-weight: bold;", "You said: {state.read().transcript}" }
-                p { style: "color: #555;", "Nina replies: {state.read().llm_reply}" }
-            }
-        }
-    }
-}
-
-// ----- Helper functions -----
-fn start_mic(state: &Rc<RefCell<AppState>>) -> impl futures::Future<Output = ()> {
-    async move {
-        // Request microphone access
-        let stream = match web_sys::navigator().media_devices().get_user_media_with_constraints(&web_sys::MediaStreamConstraints::new().audio(&web_sys::MediaTrackConstraints::new())) {
-            Ok(s) => s,
-            Err(e) => {
-                console::error_1(&JsValue::from_str(&format!("mic error: {}", e)));
-                return;
-            }
-        };
-        {
-            let mut s = state.borrow_mut();
-            s.media_stream = Some(stream.clone());
-        }
-
-        // Create MediaRecorder
-        let recorder = MediaRecorder::new_with_video_and_audio_stream_opt(&stream, None).unwrap();
-        recorder.ondataavailable({
-            let state_clone = state.clone();
-            let closure = Closure::wrap(Box::new(move |e: web_sys::BlobEvent| {
-                let data = e.data();
-                // convert blob to array buffer and send via WS
-                let state_clone = state_clone.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let array_buf = js_sys::JsFuture::from(data.array_buffer())
-                        .await
-                        .unwrap()
-                        .dyn_into::<js_sys::ArrayBuffer>()
-                        .unwrap();
-                    let bytes = js_sys::Uint8Array::new(&array_buf).to_vec();
-                    if let Some(ws) = &state_clone.borrow().ws {
-                        let _ = ws.binary(js_sys::Uint8Array::from(&bytes[..])).await;
-                    }
-                });
-            }) as Box<dyn FnMut(_)>);
-            closure.into_js_value().unchecked_ref()
-        });
-        recorder.start().unwrap();
-        {
-            let mut s = state.borrow_mut();
-            s.media_recorder = Some(recorder);
-        }
-    }
-}
-
-fn stop_mic(state: &Rc<RefCell<AppState>>) {
-    let s = state.borrow();
-    if let Some(rec) = &s.media_recorder {
-        rec.stop().unwrap();
-    }
-    if let Some(stream) = &s.media_stream {
-        // stop all tracks
-        if let Ok(tracks) = stream.get_tracks() {
-            for i in 0..tracks.length() {
-                if let Some(track) = tracks.get(i) {
-                    let _ = track.stop();
-                }
-            }
-        }
-    }
-    // clear refs
-    let mut s = state.borrow_mut();
-    s.media_recorder = None;
-    s.media_stream = None;
-}
-
-// ----- Boot -----
 fn main() {
-    dioxus::web::launch(App);
+    #[cfg(target_arch = "wasm32")]
+    {
+        console_error_panic_hook::set_once();
+        // console_log::init_with_level(log::Level::Debug).ok();
+    }
+    dioxus::web::launch(app);
+}
+
+fn app() -> Element {
+    // We'll use a signal to trigger Bevy initialization after the canvas is mounted
+    let mut bevy_initialized = use_signal(|| false);
+    let canvas_ref = use_signal(|| None::<HtmlCanvasElement>);
+
+    // When the canvas element is available, initialize Bevy
+    use_effect(move || {
+        if let Some(canvas) = canvas_ref() {
+            // Initialize Bevy with this canvas
+            spawn_bevy_app(canvas);
+            bevy_initialized.set(true);
+        }
+    });
+
+    rsx! {
+        div {
+            style: "position: relative; width: 800px; height: 600px; margin: 20px auto;",
+            canvas {
+                id: "bevy-canvas",
+                width: "800",
+                height: "600",
+                ref: move |canvas| {
+                    if let Some(canvas) = canvas {
+                        canvas_ref.set(Some(canvas));
+                    }
+                }
+            }
+            // Overlay UI
+            div {
+                style: "position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding: 20px; color: white; text-shadow: 0 0 2px black;",
+                h1 { "Nina Avatar" }
+                // Placeholder for chat UI
+                if true {
+                    div { style: "margin-top: 20px;",
+                        input { placeholder: "Type a message...", style: "padding: 8px; width: 200px;" }
+                        button { style: "margin-left: 10px; padding: 8px 16px;", "Send" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Spawns a Bevy app that renders into the given canvas element.
+fn spawn_bevy_app(canvas: HtmlCanvasElement) {
+    // Convert the canvas element into a Bevy window configuration
+    use bevy::window::{WindowTheme, WindowLevel};
+
+    // We need to create a Bevy App that uses the provided canvas.
+    // Bevy's Window plugin creates its own canvas by default; we need to tell it to use an existing canvas.
+    // In Bevy 0.17, we can use `WindowResolution::from_canvas(canvas_id_string)`.
+    // However, we need to get the canvas's ID as a string.
+    let canvas_id = canvas.id();
+    if canvas_id.is_empty() {
+        // If the canvas doesn't have an ID, set one.
+        canvas.set_id("bevy_canvas");
+    }
+    let canvas_id = canvas.id(); // Now it should have an ID
+
+    // Build the Bevy app
+    App::new()
+        .insert_resource(Msaa::Off)
+        .insert_resource(WindowResolution::from_canvas(canvas_id))
+        .insert_resource(Window {
+            present_mode: PresentMode::AutoVsync,
+            enabled_buttons: bevy::window::EnabledButtons::default(),
+            // We don't want Bevy to manage the window; we just want the canvas.
+            // Setting resolution to canvas should make it use the existing canvas.
+            ..default()
+        })
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            // We override the window creation to avoid creating a second canvas.
+            // The `Window` resource we provided will be used.
+            ..default()
+        }))
+        .insert_resource(AppState { show_chat: false })
+        .add_startup_system(setup)
+        .add_system(rotate_cube)
+        .run();
+}
+
+/// Set up a simple scene: a rotating cube.
+fn setup(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut cube_entity: ResMut<CubeEntity>,
+) {
+    // Camera
+    commands.spawn(Camera3dBundle {
+        transform: Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ..default()
+    });
+    // Light
+    commands.spawn(PointLightBundle {
+        point_light: PointLight {
+            intensity: 1500.0,
+            radius: 5.0,
+            ..default()
+        },
+        transform: Transform::from_xyz(4.0, 8.0, 4.0),
+        ..default()
+    });
+    // Cube
+    let cube = commands
+        .spawn(PbrBundle {
+            mesh: meshes.add(Mesh::from(shape::Cube { size: 1.0 })),
+            material: materials.add(Color::rgb_u8(124, 144, 255).into()),
+            transform: Transform::from_xyz(0.0, 0.0, 0.0),
+            ..default()
+        })
+        .id();
+    cube_entity.0 = cube;
+}
+
+/// Rotates the cube over time.
+fn rotate_cube(time: Res<Time>, mut cube_entity: ResMut<CubeEntity>, mut query: Query<&mut Transform>) {
+    if let Ok(mut transform) = query.get_mut(cube_entity.0) {
+        transform.rotate_y(0.5 * time.delta_secs());
+    }
 }

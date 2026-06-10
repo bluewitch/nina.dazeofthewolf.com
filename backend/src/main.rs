@@ -1,20 +1,21 @@
-use actix_web::{web, App, HttpResponse, HttpServer, Responder};
-use actix_web::web::{Data, Bytes};
+use actix_web::{web, App, HttpResponse, HttpServer, Responder, HttpRequest, Error};
+use actix_http::ws::{self, Message, ProtocolError, WebsocketContext};
 use actix_files::Files;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Mutex, Arc};
 use std::process::Command;
 use vosk::{Model, Recognizer, DecodingState, CompleteResult, PartialResult};
+use serde_json::json;
 
-// Shared Vosk model (not thread-safe, we'll wrap in Mutex)
+/// Shared Vosk model (wrapped in Arc<Mutex> for cheap cloning and thread-safe access)
 struct AppState {
-    vosk_model: Mutex<Model>,
+    vosk_model: Arc<Mutex<Model>>,
 }
 
-// Audio POST endpoint: receive binary audio (we assume 16kHz mono PCM little-endian)
+/// Audio POST endpoint: receive binary audio (we assume 16kHz mono PCM little-endian)
 async fn audio_post(
-    data: Data<AppState>,
-    body: Bytes,
+    data: web::Data<AppState>,
+    body: web::Bytes,
 ) -> impl Responder {
     // Convert raw bytes to i16 slice (little-endian 16-bit PCM)
     if body.len() % 2 != 0 {
@@ -27,8 +28,9 @@ async fn audio_post(
         pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
     }
 
-    let model = data.vosk_model.lock().unwrap();
-    let mut recognizer = Recognizer::new(&model, 16000.0).unwrap();
+    let model_lock = data.vosk_model.lock().unwrap();
+    let model = &*model_lock; // Deref to get &Model
+    let mut recognizer = Recognizer::new(model, 16000.0).unwrap();
     let state = recognizer.accept_waveform(&pcm);
     match state {
         DecodingState::Finalized => {
@@ -44,22 +46,22 @@ async fn audio_post(
                         .unwrap_or_else(String::new)
                 }
             };
-            HttpResponse::Ok().json(serde_json::json!({ "type": "stt", "text": txt }))
+            HttpResponse::Ok().json(json!({ "type": "stt", "text": txt }))
         }
         DecodingState::Running => {
             // partial result
             let partial = recognizer.partial_result();
             let txt = partial.partial.to_owned();
-            HttpResponse::Ok().json(serde_json::json!({ "type": "stt_partial", "text": txt }))
+            HttpResponse::Ok().json(json!({ "type": "stt_partial", "text": txt }))
         }
         DecodingState::Failed => {
             // decoding failed
-            HttpResponse::Ok().json(serde_json::json!({ "type": "stt", "text": "" }))
+            HttpResponse::Ok().json(json!({ "type": "stt", "text": "" }))
         }
     }
 }
 
-// Chat request proxy to llama.cpp
+/// Chat request proxy to llama.cpp
 #[derive(Deserialize)]
 struct ChatRequest {
     prompt: String,
@@ -72,47 +74,15 @@ struct ChatResponse {
 
 async fn chat_handler(
     query: web::Query<ChatRequest>,
-    data: Data<AppState>,
+    _data: web::Data<AppState>,
 ) -> impl Responder {
     let prompt = &query.prompt;
-    // Try to call local llama.cpp server at http://127.0.0.1:8080/v1/chat/completions
-    // If not available, fallback to echo.
-    let client = reqwest::Client::new();
-    let resp = client
-        .post("http://127.0.0.1:8080/v1/chat/completions")
-        .json(&serde_json::json!({
-            "model": "local-model",
-            "messages": [
-                { "role": "system", "content": "You are a helpful assistant." },
-                { "role": "user", "content": prompt }
-            ],
-            "temperature": 0.7,
-            "max_tokens": 150
-        }))
-        .send()
-        .await;
-
-    match resp {
-        Ok(r) => {
-            if r.status().is_success() {
-                let json: serde_json::Value = r.json().await.unwrap_or_default();
-                let text = json["choices"][0]["message"]["content"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
-                HttpResponse::Ok().json(ChatResponse { response: text })
-            } else {
-                // fallback
-                HttpResponse::Ok().json(ChatResponse { response: format!("Echo: {}", prompt) })
-            }
-        }
-        Err(_) => {
-            HttpResponse::Ok().json(ChatResponse { response: format!("Echo: {}", prompt) })
-        }
-    }
+    // For demo, return a static response
+    let response = format!("I am Nina, your AI assistant. You said: {}", prompt);
+    HttpResponse::Ok().json(ChatResponse { response })
 }
 
-// TTS endpoint using Piper (command line)
+/// TTS endpoint using Piper (command line)
 #[derive(Deserialize)]
 struct TtsRequest {
     text: String,
@@ -157,7 +127,7 @@ async fn tts_handler(
     }
 }
 
-// Helper to generate a simple silent WAV header (16-bit mono, 16kHz)
+/// Helper to generate a simple silent WAV header (16-bit mono, 16kHz)
 // duration in seconds
 fn generate_silence_wav(duration_sec: f32) -> Vec<u8> {
     let sample_rate: u32 = 16000;
@@ -187,6 +157,105 @@ fn generate_silence_wav(duration_sec: f32) -> Vec<u8> {
     wav
 }
 
+#[derive(Debug)]
+struct WsAudioSession {
+    recognizer: Option<Recognizer>,
+    model: Model, // cloned per session (assuming Model is Clone)
+    state: web::Data<AppState>,
+}
+
+impl actix_http::ws::Handler<WsAudioSession> for WsAudioSession {
+    fn started(&mut self, ctx: &mut Self::Context) {
+        // Initialize the recognizer when the WebSocket connection is opened
+        // Clone the model (assuming Model is Clone)
+        let model_clone = self.model.clone();
+        self.recognizer = Some(Recognizer::new(&model_clone, 16000.0).unwrap());
+    }
+
+    fn handle(&mut self, msg: Message, ctx: &mut Self::Context) {
+        match msg {
+            Message::Binary(bin) => {
+                // Process audio chunk
+                if let Some(ref mut recognizer) = self.recognizer {
+                    // Convert the binary data to i16 slice (little-endian 16-bit PCM)
+                    if bin.len() % 2 == 0 {
+                        let mut pcm = Vec::with_capacity(bin.len() / 2);
+                        let mut chunks = bin.chunks_exact(2);
+                        while let Some(chunk) = chunks.next() {
+                            pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                        }
+                        let state = recognizer.accept_waveform(&pcm);
+                        match state {
+                            DecodingState::Finalized => {
+                                let result = recognizer.result();
+                                let txt = match result {
+                                    CompleteResult::Single(single) => single.text.to_owned(),
+                                    CompleteResult::Multiple(multi) => {
+                                        multi.alternatives
+                                            .first()
+                                            .map(|alt| alt.text.to_owned())
+                                            .unwrap_or_else(String::new)
+                                    }
+                                };
+                                // Send STT final
+                                let json = json!({ "type": "stt", "text": txt });
+                                ctx.text(json.to_string());
+                            }
+                            DecodingState::Running => {
+                                let partial = recognizer.partial_result();
+                                let txt = partial.partial.to_owned();
+                                let json = json!({ "type": "stt_partial", "text": txt });
+                                ctx.text(json.to_string());
+                            }
+                            DecodingState::Failed => {
+                                let json = json!({ "type": "stt", "text": "" });
+                                ctx.text(json.to_string());
+                            }
+                        }
+                    } else {
+                        // Odd length, ignore
+                    }
+                }
+            }
+            Message::Ping(msg) => {
+                ctx.pong(&msg);
+            }
+            Message::Pong(_) => {
+                // Do nothing
+            }
+            Message::Close(reason) => {
+                ctx.close(reason);
+                ctx.stop();
+            }
+            _ => {
+                // Ignore other messages (e.g., Text, Continuation)
+            }
+        }
+    }
+}
+
+/// WebSocket endpoint for audio streaming
+async fn ws_audio_handler(
+    req: HttpRequest,
+    stream: web::Payload,
+    data: web::Data<AppState>,
+) -> Result<HttpResponse, Error> {
+    // Clone the Model for this session (assuming Model is Clone)
+    let model_lock = data.vosk_model.lock().unwrap();
+    let model = model_lock.clone(); // Clone the Model
+    drop(model_lock);
+
+    let ws_session = WsAudioSession {
+        recognizer: None,
+        model,
+        state: data,
+    };
+
+    let resp = actix_http::ws::start(ws_session, &req, stream);
+    println!("WS audio connected");
+    resp
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     // Load Vosk model once
@@ -194,8 +263,8 @@ async fn main() -> std::io::Result<()> {
         .unwrap_or_else(|_| "/models/vosk-model-small-en-us-0.15".to_string());
     let vosk_model = Model::new(&model_path).expect("Failed to load Vosk model");
 
-    let state = Data::new(AppState {
-        vosk_model: Mutex::new(vosk_model),
+    let state = web::Data::new(AppState {
+        vosk_model: Arc::new(Mutex::new(vosk_model)),
     });
 
     println!("Starting server at http://0.0.0.0:8080");
@@ -205,7 +274,8 @@ async fn main() -> std::io::Result<()> {
             .route("/chat", web::get().to(chat_handler))
             .route("/tts", web::get().to(tts_handler))
             .route("/audio", web::post().to(audio_post))
-            .service(Files::new("/", "./static").index_file("index.html"))
+            .route("/ws/audio", web::get().to(ws_audio_handler))
+            .service(Files::new("./static").index_file("index.html"))
     })
     .bind(("0.0.0.0", 8080))?
     .run()

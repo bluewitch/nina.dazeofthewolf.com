@@ -4,10 +4,21 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+bevy = { version = "0.17", features = ["webgpu"] }
 dioxus = { version = "0.5", features = ["web"] }
-gloo-net = { version = "0.4", features = ["websocket"] }
-serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
-wasm-bindgen = "0.2"
-js-sys = "0.3"
-web-sys = { version = "0.3", features = ["WebSocket", "Blob", "AudioContext", "MediaStream", "MediaRecorder", "CanvasRenderingContext2d", "HtmlCanvasElement"] }
+serde_json = "1.0"
+# Optional dependencies for web debugging
+console_error_panic_hook = { version = "0.1", optional = true }
+console_log = { version = "0.2", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# No extra dependencies needed; we'll use the optional ones from above via features
+
+[target.'cfg(target_arch = "wasm32")'.features]
+default = ["console_error_panic_hook", "console_log"]
+
+[profile.release]
+strip = true
+lto = true
+panic = "abort"
