@@ -38,11 +38,11 @@ fn app() -> Element {
 
     rsx! {
         div {
-            style: "position: relative; width: 800px; height: 600px; margin: 20px auto;",
+            style: "position: relative; width: 100%; max-width: 900px; height: 600px; margin: 20px auto; background: #1e1e1e; border-radius: 12px; overflow: hidden; box-shadow: 0 4px 24px rgba(0,0,0,0.5);",
             canvas {
                 id: "bevy-canvas",
-                width: "800",
-                height: "600",
+                width: "100%",
+                height: "100%",
                 ref: move |canvas| {
                     if let Some(canvas) = canvas {
                         canvas_ref.set(Some(canvas));
@@ -51,21 +51,35 @@ fn app() -> Element {
             }
             // Overlay UI
             div {
-                style: "position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding: 20px; color: white; text-shadow: 0 0 2px black;",
-                h1 { "Nina Avatar" }
-                // Placeholder for chat UI
-                if true {
-                    div { style: "margin-top: 20px;",
-                        input { placeholder: "Type a message...", style: "padding: 8px; width: 200px;" }
-                        button { style: "margin-left: 10px; padding: 8px 16px;", "Send" }
+                style: "position: absolute; inset: 0; pointer-events: none; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding: 20px; color: white; text-shadow: 0 0 2px black;",
+                h1 {
+                    style: "font-size: 2rem; margin-bottom: 10px;",
+                    "Nina Avatar"
+                }
+                // Chat log placeholder
+                div {
+                    style: "margin-top: 20px; width: 100%; max-width: 500px; background: rgba(0,0,0,0.4); border-radius: 8px; padding: 10px; max-height: 300px; overflow-y: auto;",
+                    // Example messages
+                    div { style: "margin-bottom: 8px;", "[System] Welcome to Nina Avatar." }
+                    div { style: "margin-bottom: 8px; opacity: 0.8;", "Nina: Hello! How can I assist you today?" }
+                }
+                // Input area
+                div {
+                    style: "margin-top: 20px; display: flex; gap: 10px; width: 100%; max-width: 500px;",
+                    input {
+                        placeholder: "Type a message...",
+                        style: "flex: 1; padding: 8px; border: none; border-radius: 4px; background: rgba(255,255,255,0.1); color: white; font-size: 1rem;",
+                        // We cannot handle input here without event handlers; placeholder only.
+                    }
+                    button {
+                        style: "padding: 8px 16px; background: #4a90e2; border: none; border-radius: 4px; color: white; cursor: pointer; font-size: 1rem;",
+                        "Send"
                     }
                 }
             }
         }
     }
 }
-
-/// Spawns a Bevy app that renders into the given canvas element.
 fn spawn_bevy_app(canvas: HtmlCanvasElement) {
     // Convert the canvas element into a Bevy window configuration
     use bevy::window::{WindowTheme, WindowLevel};
